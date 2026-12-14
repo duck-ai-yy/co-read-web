@@ -2123,7 +2123,9 @@ const MIGRATION_VERSION_KEY = "migrationVersion";
 const CURRENT_MIGRATION_VERSION = 5;
 
 // v4 脏 annotation 判定阈值（百分比坐标体系下）
-// - 单页 rect 数 > 50：通常是 Cmd+A 全选 / textLayer 异常吞下整段
+// - 单页"合并后行数" > 50：通常是 Cmd+A 全选 / textLayer 异常吞下整段
+//   注意按 mergeRectsByLine 后的行数计，不按原始 rect 数：真实论文 PDF 一行常被切成 10-20 个 span，
+//   按原始 rect 计时选 3 行就 >50 → 正常选区被静默拒绝（"点了颜色没生成高亮"）
 // - 单 rect 边长 > 0.95：单 rect 近似覆盖整页（容器级 rect 的特征 —— widthPct/heightPct ≈ 1.0）
 // 历史教训：阈值 0.5 太严格，把"极宽段落选区（widthPct ~0.7）"误杀；0.95 只挡容器级 rect。
 // 源头修复见 describeSelection：跨页选区时 Range.getClientRects() 会返回 textLayer 容器级 rect，
@@ -2143,7 +2145,7 @@ function isDirtyAnnotation(ann) {
   if (!ann || !Array.isArray(ann.pages)) return false;
   return ann.pages.some((p) => {
     if (!p || !Array.isArray(p.rects)) return false;
-    if (p.rects.length > DIRTY_PAGE_RECT_LIMIT) return true;
+    if (mergeRectsByLine(p.rects).length > DIRTY_PAGE_RECT_LIMIT) return true;
     return p.rects.some((r) => (r?.widthPct || 0) > DIRTY_RECT_SIZE_LIMIT || (r?.heightPct || 0) > DIRTY_RECT_SIZE_LIMIT);
   });
 }
@@ -3289,6 +3291,7 @@ async function createAnnotation(color) {
     console.warn("[createAnnotation] selection rejected (too large / dirty):", {
       pageCount: desc.pages.length,
       maxRectsPerPage: Math.max(...desc.pages.map((p) => p.rects.length)),
+      maxLinesPerPage: Math.max(...desc.pages.map((p) => mergeRectsByLine(p.rects).length)),
       maxRectWidthPct: Math.max(...desc.pages.flatMap((p) => p.rects.map((r) => r.widthPct || 0))),
       maxRectHeightPct: Math.max(...desc.pages.flatMap((p) => p.rects.map((r) => r.heightPct || 0))),
     });
