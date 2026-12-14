@@ -43,6 +43,8 @@ MODEL = os.environ.get("LLM_MODEL") or _model
 CORE_RULES = (ROOT / "prompts" / "core_rules.md").read_text(encoding="utf-8")
 TOPIC_TEMPLATE = (ROOT / "prompts" / "topic_context.md").read_text(encoding="utf-8")
 USER_TEMPLATE = (ROOT / "prompts" / "user_persona.md").read_text(encoding="utf-8")
+# 论文元信息抽取（文件命名 / 笔记 frontmatter 用）：独立一次性调用，不进阅读对话的 system prompt
+PAPER_META_PROMPT = (ROOT / "prompts" / "paper_meta.md").read_text(encoding="utf-8")
 print(f"→ provider={provider}  model={MODEL}  endpoint={BASE_URL}")
 
 app = FastAPI()
@@ -52,6 +54,8 @@ app = FastAPI()
 # 出问题（worker 加载、CORS、地区性访问）都会让 getDocument 静默失败。
 # 自托管后所有 PDF.js 资源同源，可以从 Network 面板一眼看出哪个挂了。
 app.mount("/vendor/pdfjs", StaticFiles(directory=ROOT / "vendor" / "pdfjs"), name="pdfjs")
+# pdf-lib（MIT）：导出时把高亮写进 PDF；自托管，导出时才懒加载
+app.mount("/vendor/pdf-lib", StaticFiles(directory=ROOT / "vendor" / "pdf-lib"), name="pdflib")
 
 
 @app.post("/api/chat")
@@ -127,6 +131,54 @@ async def chat(req: Request):
             await client.aclose()
 
     return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.post("/api/paper-meta")
+async def paper_meta(req: Request):
+    """抽论文元信息（作者 / 年份 / 短标题 / 方法 / 发表处），非流式、返回 JSON。
+    前端发：text（论文开头若干页）、hints（已知线索：arxivId / PDF 内嵌 title、author 等）。
+    独立于 /api/chat：不带 core_rules、不进对话历史，避免污染阅读对话和 cache 前缀。"""
+    import json, re
+    body = await req.json()
+    text = (body.get("text") or "")[:12000]
+    hints = body.get("hints") or {}
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="empty text")
+    user = f"## 已知线索\n{json.dumps(hints, ensure_ascii=False)}\n\n## 论文开头文本\n{text}"
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": PAPER_META_PROMPT},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0,
+        "stream": False,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            r = await client.post(
+                f"{BASE_URL}/chat/completions",
+                json=payload,
+                headers={"Authorization": f"Bearer {API_KEY}"},
+            )
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"上游连接失败：{e}")
+    if r.status_code >= 400:
+        raise HTTPException(status_code=r.status_code, detail=r.text[:500])
+    try:
+        content = r.json()["choices"][0]["message"]["content"] or ""
+    except Exception:
+        raise HTTPException(status_code=502, detail="上游返回格式异常")
+    # 模型偶尔包 ```json 代码块或前后带废话 → 取第一个 {...}
+    m = re.search(r"\{.*\}", content, re.S)
+    if not m:
+        raise HTTPException(status_code=502, detail="未返回 JSON")
+    try:
+        data = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=502, detail="JSON 解析失败")
+    keys = ["author", "year", "short_title", "method", "venue", "title", "authors"]
+    return {k: data.get(k, [] if k == "authors" else "") for k in keys}
 
 
 @app.post("/api/event")
