@@ -201,6 +201,7 @@ const I18N = {
     mdGroupReading: "按阅读顺序",
     mdGroupTag: "按标签归类",
     mdRoleUser: "你",
+    mdOpenOriginal: "原文",
     mdRoleAgent: "Agent",
     mdExportTitlePrefix: (title) => `# 笔记：${title}`,
     // 错误
@@ -391,6 +392,7 @@ const I18N = {
     mdGroupReading: "by reading order",
     mdGroupTag: "grouped by tag",
     mdRoleUser: "You",
+    mdOpenOriginal: "Source",
     mdRoleAgent: "Agent",
     mdExportTitlePrefix: (title) => `# Note: ${title}`,
     errNotStream: "The upstream response is not a stream.",
@@ -1070,6 +1072,11 @@ async function loadPdf({ url, file, topicId }) {
     // maybePrimeSummary 的"已总结过"检测会失败 → 每次重开都重发 LLM 请求浪费 token
     await hydratePromise.catch(() => {});
     maybePrimeSummary();
+    // 后台抽论文元信息（文件命名 + 导出 frontmatter）；本地文件名已符合格式的不调 AI
+    ensurePaperMeta(state.pdfKey, state.pdfText, {
+      pdfTitle: state.pdfMeta?.title || "",
+      pdfAuthor: state.pdfMeta?.author || "",
+    }).catch(() => {});
   } catch (e) {
     console.error("[loadPdf]", e);
     hideLoadingMask();
@@ -1281,6 +1288,160 @@ async function citeFetchMeta(arxivId, doi) {
 function citePersist(pdfKey, meta) {
   if (!pdfKey || !meta) return;
   writeMeta(CITE_META_PREFIX + pdfKey, meta).catch((e) => console.warn("[citePersist]", e));
+}
+
+// ══════ 论文元信息 + 文件命名（导出到 Obsidian 用）══════
+// 命名格式（与用户本地文件夹一致）：{作者}{年份}_{短标题}_{方法}_{发表处}
+//   例：Dillon2025_ShiftingWorkPatternsGenAI_FieldExp_NBERw33795
+// 来源优先级：① 本地 PDF 文件名本身符合格式 → 直接解析（用户自己定的名最权威，不调 AI）
+//            ② 否则调 /api/paper-meta（prompts/paper_meta.md 定义判断标准）→ AI 抽取
+// 结果按 pdfKey 存 metadata store（key = "papermeta:<pdfKey>"），一篇论文只抽一次
+const PAPER_META_PREFIX = "papermeta:";
+const _paperMetaCache = new Map();     // pdfKey → meta（同步可读，导出时 picker 前要用）
+const _paperMetaInflight = new Map();  // pdfKey → Promise（防重复请求）
+const PAPER_FILE_RE = /^([A-Za-z]+)(\d{4})_([^_]+)_([^_]+)_(.+)$/;
+
+// "file:NAME:size" → NAME（本地 PDF 的真实文件名，含 .pdf）
+function localFileNameFromKey(pdfKey) {
+  if (!pdfKey || !pdfKey.startsWith("file:")) return "";
+  const rest = pdfKey.slice(5);
+  const i = rest.lastIndexOf(":");
+  return i > 0 ? rest.slice(0, i) : rest;
+}
+
+// 去掉（可能重复的）.pdf 后缀："X.pdf.pdf" → "X"
+function stripPdfExt(name) {
+  return (name || "").replace(/(\.pdf)+$/i, "");
+}
+
+function parsePaperFileName(base) {
+  const m = (base || "").match(PAPER_FILE_RE);
+  return m ? { author: m[1], year: m[2], shortTitle: m[3], method: m[4], venue: m[5], source: "filename" } : null;
+}
+
+// 只留 ASCII 字母数字（去重音 / 撇号 / 空格）；keepDot 给 venue 用（arXiv2604.08678）
+function _asciiWord(s, keepDot = false) {
+  return String(s || "")
+    .normalize("NFD").replace(/[̀-ͯ]/g, "")
+    .replace(keepDot ? /[^A-Za-z0-9.]/g : /[^A-Za-z0-9]/g, "");
+}
+
+function normalizePaperMeta(raw, arxivId) {
+  if (!raw) return null;
+  const pm = {
+    author: _asciiWord(raw.author),
+    year: String(raw.year || "").match(/\d{4}/)?.[0] || "",
+    shortTitle: _asciiWord(raw.short_title ?? raw.shortTitle),
+    method: _asciiWord(raw.method),
+    venue: _asciiWord(raw.venue, true),
+    title: String(raw.title || "").trim(),
+    authors: Array.isArray(raw.authors) ? raw.authors.map((a) => String(a).trim()).filter(Boolean).slice(0, 20) : [],
+    source: "ai",
+  };
+  // arXiv 论文：没找到正式发表处 → 统一用 arXiv 编号（与用户现有命名一致）
+  if (arxivId) {
+    if (!pm.venue || /^(arxiv|preprint)/i.test(pm.venue)) pm.venue = `arXiv${arxivId}`;
+    if (!pm.year) pm.year = `20${arxivId.slice(0, 2)}`;
+  }
+  return pm;
+}
+
+// 同步取（只读内存）；导出前 picker 必须同步拿文件名
+function getPaperMetaSync(pdfKey) {
+  if (_paperMetaCache.has(pdfKey)) return _paperMetaCache.get(pdfKey);
+  const parsed = parsePaperFileName(stripPdfExt(localFileNameFromKey(pdfKey)));
+  if (parsed) _paperMetaCache.set(pdfKey, parsed);
+  return parsed;
+}
+
+// 异步取（内存 → IDB），不触发 AI
+async function loadPaperMeta(pdfKey) {
+  const hit = getPaperMetaSync(pdfKey);
+  if (hit) return hit;
+  try {
+    const stored = await readMeta(PAPER_META_PREFIX + pdfKey);
+    if (stored) { _paperMetaCache.set(pdfKey, stored); return stored; }
+  } catch (_) {}
+  return null;
+}
+
+// 打开论文后后台调用：没有就让 AI 抽一次并存下
+async function ensurePaperMeta(pdfKey, text, hints = {}) {
+  if (!pdfKey) return null;
+  const have = await loadPaperMeta(pdfKey);
+  if (have) return have;
+  if (!text || !text.trim()) return null;
+  if (_paperMetaInflight.has(pdfKey)) return _paperMetaInflight.get(pdfKey);
+  const arxivId = citeArxivIdFromKey(pdfKey);
+  const job = (async () => {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 45000);
+      const resp = await fetch("/api/paper-meta", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: text.slice(0, 12000), hints: { arxivId, ...hints } }),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) return null;
+      const pm = normalizePaperMeta(await resp.json(), arxivId);
+      if (!pm || !pm.author || !pm.year) return null;
+      _paperMetaCache.set(pdfKey, pm);
+      writeMeta(PAPER_META_PREFIX + pdfKey, pm).catch((e) => console.warn("[paperMeta save]", e));
+      return pm;
+    } catch (e) {
+      console.warn("[ensurePaperMeta]", e);
+      return null;
+    } finally {
+      _paperMetaInflight.delete(pdfKey);
+    }
+  })();
+  _paperMetaInflight.set(pdfKey, job);
+  return job;
+}
+
+// 一篇论文对应的文件名：{ pdf: Obsidian 里链接的 PDF 文件名, base: 笔记 .md 的主名 }
+//   本地 PDF → 链接用真实文件名（哪怕是 .pdf.pdf，保证点得开），笔记名去掉 .pdf
+//   网址论文 → 按命名格式生成；元信息还没抽到 → 退回标题
+function paperFiles(pdfKey, fallbackTitle) {
+  const local = localFileNameFromKey(pdfKey);
+  if (local) return { pdf: local, base: stripPdfExt(local) };
+  const pm = getPaperMetaSync(pdfKey);
+  const base = pm && pm.author && pm.year
+    ? [`${pm.author}${pm.year}`, pm.shortTitle, pm.method, pm.venue].filter(Boolean).join("_")
+    : _safeFileName(fallbackTitle || t("exportNoteFallback"));
+  return { pdf: `${base}.pdf`, base };
+}
+
+// Obsidian 标签只允许字母 / 数字 / _ / - / /，且不能纯数字
+function _obsTag(s) {
+  const tag = String(s || "").trim().replace(/[^\p{L}\p{N}_\-/]+/gu, "_").replace(/^_+|_+$/g, "");
+  if (!tag) return "";
+  return /^\d+$/.test(tag) ? `t${tag}` : tag;
+}
+
+// 笔记 frontmatter（Obsidian properties）
+function buildPaperFrontmatter(pdfKey, files, pdfMeta, topic) {
+  const pm = getPaperMetaSync(pdfKey) || {};
+  const q = (v) => JSON.stringify(String(v));
+  const title = pm.title || (pdfMeta && pdfMeta.title) || "";
+  const authors = (pm.authors && pm.authors.length)
+    ? pm.authors
+    : ((pdfMeta && pdfMeta.author) ? pdfMeta.author.split(/\s*[,;]\s*|\s+and\s+/i).filter(Boolean) : []);
+  const L = ["---"];
+  if (title) L.push(`title: ${q(title)}`);
+  if (authors.length) L.push(`authors: [${authors.map(q).join(", ")}]`);
+  if (pm.year) L.push(`year: ${pm.year}`);
+  if (pm.venue) L.push(`venue: ${q(pm.venue)}`);
+  if (pm.method) L.push(`method: ${q(pm.method)}`);
+  if (pm.author && pm.year) L.push(`citekey: ${q(pm.author + pm.year)}`);
+  L.push(`pdf: ${q(`[[${files.pdf}]]`)}`);
+  if (topic) L.push(`topic: ${q(displayTopicName(topic))}`);
+  const tags = ["paper", _obsTag(pm.method)].filter(Boolean);
+  L.push(`tags: [${tags.map(q).join(", ")}]`);
+  L.push("---", "");
+  return L;
 }
 
 // ── 格式化函数（纯函数：meta → string）──
@@ -2949,6 +3110,41 @@ const _bootstrapPromise = (async () => {
 
 // ── 选区 → annotation ──
 // 把 selection 按 page 切片：每个 page 的 rects（百分比） + 该页文字
+// Obsidian PDF 选区链接定位：[[x.pdf#page=N&selection=bi,bo,ei,eo]]
+//   bi/ei = 该页 textLayer 里 text div（pdf.js textDivs）的序号，bo/eo = div 内字符偏移
+//   Obsidian 内置同样基于 pdf.js 4.x 的 textLayer，序号规则一致 → 点链接直接选中这段原文
+// range 已被截到该页 textLayer 内；算不出来返回 null（导出时退化为只跳页）
+function computeObsidianSelection(range, textLayer) {
+  const divs = textLayer.querySelectorAll('span[role="presentation"]');
+  let bi = -1, ei = -1;
+  for (let i = 0; i < divs.length; i++) {
+    if (!range.intersectsNode(divs[i])) continue;
+    if (bi < 0) bi = i;
+    ei = i;
+  }
+  if (bi < 0) return null;
+  // div 内字符偏移：累加 (container, offset) 之前的文本长度（find 高亮会把文本拆成多个节点）
+  const offsetIn = (div, container, offset) => {
+    if (!div.contains(container)) return null;
+    if (container.nodeType !== Node.TEXT_NODE) {
+      const r = document.createRange();
+      r.setStart(div, 0);
+      r.setEnd(container, offset);
+      return r.toString().length;
+    }
+    let n = 0;
+    const w = document.createTreeWalker(div, NodeFilter.SHOW_TEXT);
+    for (let t = w.nextNode(); t; t = w.nextNode()) {
+      if (t === container) return n + offset;
+      n += t.length;
+    }
+    return null;
+  };
+  const bo = offsetIn(divs[bi], range.startContainer, range.startOffset) ?? 0;
+  const eo = offsetIn(divs[ei], range.endContainer, range.endOffset) ?? divs[ei].textContent.length;
+  return [bi, bo, ei, eo];
+}
+
 function describeSelection(sel) {
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
   const range = sel.getRangeAt(0);
@@ -3038,6 +3234,7 @@ function describeSelection(sel) {
     // 该页文字：截取 range 与该页 textLayer 的交集
     const textLayer = pageEl.querySelector(".textLayer");
     let pageText = "";
+    let obsSel = null;
     if (textLayer) {
       const sub = range.cloneRange();
       // 把 sub range 截到该 page textLayer 边界内
@@ -3049,9 +3246,10 @@ function describeSelection(sel) {
           sub.setEnd(textLayer, textLayer.childNodes.length);
         }
         pageText = sub.toString().replace(/\s+/g, " ").trim();
+        obsSel = computeObsidianSelection(sub, textLayer);
       } catch (_) { /* range 边界异常时退回整段 */ }
     }
-    pages.push({ page: pn, text: pageText, rects: rects2 });
+    pages.push(obsSel ? { page: pn, text: pageText, rects: rects2, sel: obsSel } : { page: pn, text: pageText, rects: rects2 });
   }
   if (pages.length === 0) return null;
 
@@ -4842,7 +5040,25 @@ function isAnnIncluded(ann) {
 
 // 一条 annotation 的导出行：整块包进 blockquote，模拟预览页 L2/L3 层级缩进
 // （quote 是 block 的"锚"，下面 @AI 对话视觉上从属于这条 quote）
-function _exportCommentLines(ann, getThread) {
+// ctx = { pdf: Obsidian 里 PDF 文件名, palette }：每条划线后跟一行
+//   [[x.pdf#page=5&selection=…|原文 p.5]] #标签 ^hl-xxxx
+//   点链接 → Obsidian 打开 PDF 并选中这段原文；^hl-xxxx 是块 ID，别的笔记可 [[笔记#^hl-xxxx]] 引用
+function _annObsidianLine(ann, ctx) {
+  if (!ctx || !ctx.pdf) return "";
+  const first = (ann.pages || [])[0];
+  const parts = [];
+  if (first) {
+    const sel = Array.isArray(first.sel) && first.sel.length === 4 ? `&selection=${first.sel.join(",")}` : "";
+    parts.push(`[[${ctx.pdf}#page=${first.page}${sel}|${t("mdOpenOriginal")} ${annPageLabel(ann)}]]`);
+  }
+  const tag = (ctx.palette || []).find((p) => p.id === ann.color);
+  const tagName = _obsTag(tag ? displayTagLabel(tag) : (COLOR_MAP[ann.color]?.label || ""));
+  if (tagName) parts.push(`#${tagName}`);
+  parts.push(`^hl-${String(ann.id || "").replace(/[^A-Za-z0-9]/g, "").slice(0, 8).toLowerCase()}`);
+  return parts.join(" ");
+}
+
+function _exportCommentLines(ann, getThread, ctx) {
   const out = [];
   const quote = (ann.text || "").replace(/\s+/g, " ").trim();
   out.push(`> "${quote}" — ${annPageLabel(ann)}`);
@@ -4859,6 +5075,9 @@ function _exportCommentLines(ann, getThread) {
     for (let i = 1; i < lines.length; i++) out.push(`> ${lines[i]}`);
   }
   out.push("");  // 与下一条 ann 之间留空行 → markdown 视觉上分块
+  // 链接行必须与 blockquote 隔一个空行，否则会被当成 quote 的懒续行
+  const obs = _annObsidianLine(ann, ctx);
+  if (obs) out.push(obs, "");
   return out;
 }
 
@@ -4866,7 +5085,8 @@ function _exportCommentLines(ann, getThread) {
 //   anns: 该 PDF 的 annotation 数组；getThread(id) → thread；palette: 主题色板
 //   groupMode: "tag"（按标签归类）/ "reading"（按创建时间平铺）
 //   pdfMeta: PDF 内嵌 metadata { title, author, subject, keywords }（可选）
-function buildPdfNoteSection(anns, getThread, palette, groupMode = "tag", pdfMeta) {
+function buildPdfNoteSection(anns, getThread, palette, groupMode = "tag", pdfMeta, pdfFile) {
+  const ctx = { pdf: pdfFile, palette };
   const lines = [];
   // 0. PDF metadata 行（来自论文文件嵌入字段）
   if (pdfMeta) {
@@ -4888,7 +5108,7 @@ function buildPdfNoteSection(anns, getThread, palette, groupMode = "tag", pdfMet
     );
     if (sorted.length) lines.push(t("mdHighlightNotes"), "");
     for (const ann of sorted) {
-      lines.push(..._exportCommentLines(ann, getThread));
+      lines.push(..._exportCommentLines(ann, getThread, ctx));
     }
   } else {
     // 按标签归类（palette 顺序；色不在 palette → 末尾「其它」）
@@ -4905,7 +5125,7 @@ function buildPdfNoteSection(anns, getThread, palette, groupMode = "tag", pdfMet
         (a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0)
       );
       for (const ann of sorted) {
-        lines.push(..._exportCommentLines(ann, getThread));
+        lines.push(..._exportCommentLines(ann, getThread, ctx));
       }
     }
   }
@@ -4958,10 +5178,16 @@ async function generateTopicMarkdownFiles(topicId, groupMode = "tag") {
       getThread = (id) => tmap.get(id);
     }
     const sub = `${t("mdSubTopicPrefix", displayTopicName(topic))}${t("mdSubGroupBody", subGroup)}`;
-    const lines = _exportHeader(t("mdNoteTitle", title), sub, palette);
     const pdfMeta = (topic.pdfMetas || {})[pdfKey];
-    lines.push(...buildPdfNoteSection(anns, getThread, palette, groupMode, pdfMeta));
-    const base = _safeFileName(title);
+    await loadPaperMeta(pdfKey);
+    const pf = paperFiles(pdfKey, title);
+    const lines = [
+      ...buildPaperFrontmatter(pdfKey, pf, pdfMeta, topic),
+      ..._exportHeader(t("mdNoteTitle", getPaperMetaSync(pdfKey)?.title || title), sub, palette),
+    ];
+    lines.push(...buildPdfNoteSection(anns, getThread, palette, groupMode, pdfMeta, pf.pdf));
+    // 笔记名 = PDF 主名 → 同一文件夹里按名排序紧挨着、搜作者年份一起出来
+    const base = pf.base;
     const dupCount = seen.get(base) || 0;
     seen.set(base, dupCount + 1);
     const fname = dupCount === 0 ? `${base}.md` : `${base}-${dupCount + 1}.md`;
@@ -4977,8 +5203,12 @@ function generateCurrentPdfMarkdown(groupMode = "tag") {
   const title = state.pdfTitle || deriveTitleFromPdfKey(state.pdfKey) || t("exportNoteFallback");
   const subGroup = groupMode === "reading" ? t("mdGroupReading") : t("mdGroupTag");
   const sub = `${topic ? t("mdSubTopicPrefix", displayTopicName(topic)) : ""}${t("mdSubGroupBody", subGroup)}`;
-  const lines = _exportHeader(t("mdNoteTitle", title), sub, palette);
-  lines.push(...buildPdfNoteSection(state.annotations, (id) => state.threads[id], palette, groupMode, state.pdfMeta));
+  const pf = paperFiles(state.pdfKey, title);
+  const lines = [
+    ...buildPaperFrontmatter(state.pdfKey, pf, state.pdfMeta, topic),
+    ..._exportHeader(t("mdNoteTitle", getPaperMetaSync(state.pdfKey)?.title || title), sub, palette),
+  ];
+  lines.push(...buildPdfNoteSection(state.annotations, (id) => state.threads[id], palette, groupMode, state.pdfMeta, pf.pdf));
   return lines.join("\n");
 }
 
@@ -5467,12 +5697,17 @@ async function downloadFromExportPage() {
     if (isTopic && !topic) return;
 
     // 先估算文件名 / 后缀（不依赖后续异步生成）
-    const baseName = isTopic
-      ? _safeFileName(topic.name)
-      : _safeFileName(state.pdfTitle || deriveTitleFromPdfKey(state.pdfKey) || t("exportNoteFallback"));
     // topic 多于 1 篇 → .zip；否则 .md
     const probableExt = isTopic && (topic.pdfKeys || []).length > 1 ? ".zip" : ".md";
-    const suggestedName = `${baseName}-${stamp}${probableExt}`;
+    // 单篇笔记 .md 与 PDF 同名（不加时间戳），这样放进同一文件夹即关联；zip 用主题名 + 时间戳
+    let suggestedName;
+    if (probableExt === ".zip") {
+      suggestedName = `${_safeFileName(topic.name)}-${stamp}.zip`;
+    } else {
+      const key = isTopic ? (topic.pdfKeys || [])[0] : state.pdfKey;
+      const title = isTopic ? deriveTitleFromPdfKey(key) : (state.pdfTitle || deriveTitleFromPdfKey(state.pdfKey));
+      suggestedName = key ? `${paperFiles(key, title).base}.md` : `${_safeFileName(topic ? topic.name : "")}-${stamp}.md`;
+    }
 
     // 步骤 1：抢在 await 前弹 picker（保留用户手势）
     let handle = null;
