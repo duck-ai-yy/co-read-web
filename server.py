@@ -54,6 +54,8 @@ app = FastAPI()
 # 出问题（worker 加载、CORS、地区性访问）都会让 getDocument 静默失败。
 # 自托管后所有 PDF.js 资源同源，可以从 Network 面板一眼看出哪个挂了。
 app.mount("/vendor/pdfjs", StaticFiles(directory=ROOT / "vendor" / "pdfjs"), name="pdfjs")
+# pdf-lib（MIT）：导出时把高亮写进 PDF；自托管，导出时才懒加载
+app.mount("/vendor/pdf-lib", StaticFiles(directory=ROOT / "vendor" / "pdf-lib"), name="pdflib")
 
 
 @app.post("/api/chat")

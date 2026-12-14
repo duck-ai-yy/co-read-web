@@ -170,6 +170,9 @@ const I18N = {
     exportBackAria: "返回",
     exportTitle: "导出笔记",
     exportDownload: "下载笔记",
+    exportDownloadWithPdf: "下载笔记 + 高亮 PDF",
+    exportPdfFailed: "高亮 PDF 生成失败（笔记已保存）。可能是 PDF 加密或结构异常，详情见 console。",
+    exportPdfReplaceConfirm: (name) => `文件夹里已有「${name}」。\n将替换为带高亮的版本：原文内容不变，只加上划线高亮和批注。\n\n继续？`,
     exportScopeLabel: "范围",
     exportScopeCurrent: "当前篇",
     exportScopeTopic: "整个主题",
@@ -362,6 +365,9 @@ const I18N = {
     exportBackAria: "Back",
     exportTitle: "Export note",
     exportDownload: "Download notes",
+    exportDownloadWithPdf: "Download notes + highlighted PDF",
+    exportPdfFailed: "Failed to build the highlighted PDF (notes were saved). The PDF may be encrypted or malformed — see console.",
+    exportPdfReplaceConfirm: (name) => `"${name}" already exists in this folder.\nIt will be replaced by a highlighted version: same content, plus your highlights and comments.\n\nContinue?`,
     exportScopeLabel: "Scope",
     exportScopeCurrent: "Current paper",
     exportScopeTopic: "Whole topic",
@@ -923,6 +929,15 @@ function derivePdfKey(url) {
   return `url:${url}`;
 }
 
+// 本地文件 key = name+size。导出「高亮 PDF」替换原件后 size 会变 → 再打开会被当成新论文、划线全丢。
+// 修法：精确 key 不在任何主题里时，沿用同名文件已有的 key（论文文件名按作者年份命名，同名即同篇）
+function resolveFileKey(name, key) {
+  const all = Object.values(state.topics || {}).flatMap((tp) => tp.pdfKeys || []);
+  if (all.includes(key)) return key;
+  const prefix = `file:${name}:`;
+  return all.find((k) => k.startsWith(prefix)) || key;
+}
+
 async function loadPdf({ url, file, topicId }) {
   resetReaderState();
   showLoadingMask(t("loadingFetchPdf"));
@@ -958,7 +973,7 @@ async function loadPdf({ url, file, topicId }) {
       docSrc = { data: await file.arrayBuffer(), ...PDFJS_DOC_OPTS };
       title = file.name;
       // 文件用 name+size 当 key —— content hash 太重，对论文场景这俩稳定够用
-      pdfKey = `file:${file.name}:${file.size}`;
+      pdfKey = resolveFileKey(file.name, `file:${file.name}:${file.size}`);
     } else {
       const isHttp = /^https?:\/\//.test(url);
       const urlSrc = isHttp ? `/api/fetch-pdf?url=${encodeURIComponent(url)}` : url;
@@ -5260,7 +5275,7 @@ function _makeZipBlob(files) {
   let offset = 0;
   for (const f of files) {
     const nameBytes = enc.encode(f.name);
-    const data = enc.encode(f.text);
+    const data = f.bytes || enc.encode(f.text);  // 二进制（PDF）直接用 bytes
     const crc = _zipCrc32(data);
     const size = data.length;
     // local file header (30 bytes + name)
@@ -5452,6 +5467,7 @@ function _persistExportThread(doc, thread) {
 
 // 渲染导出页预览树
 async function refreshExportPreview() {
+  els.exportDownloadBtn.textContent = t(exportState.scope === "current" ? "exportDownloadWithPdf" : "exportDownload");
   const box = els.exportPreview;
   box.replaceChildren();
   const palette = state.topics[exportState.topicId]?.palette || [];
@@ -5685,6 +5701,126 @@ function _renderExportDocTree(doc, palette) {
   return frag;
 }
 
+// ══════ 高亮 PDF 导出（方案 B：把划线直接写进 PDF 文件）══════
+// 每条划线 → 每页一个标准 PDF Highlight 注释（QuadPoints + 标签色 + 评论进 Contents）
+// 任何阅读器（Obsidian / Edge / Acrobat / Zotero）都能看到彩色高亮，点开看评论。
+// 幂等：注释 NM 统一用 "coread-" 前缀；再次导出时先删掉旧的 co-read 注释再写，不会叠加。
+// 坐标：ann 存的是页面盒百分比（左上原点）→ 用 pdf.js viewport.convertToPdfPoint 转 PDF 坐标
+//       （自动处理页面旋转 / CropBox 偏移）。
+const COREAD_ANNOT_PREFIX = "coread-";
+let _pdfLibPromise = null;
+function loadPdfLib() {
+  if (!_pdfLibPromise) _pdfLibPromise = import("/vendor/pdf-lib/pdf-lib.esm.min.js");
+  return _pdfLibPromise;
+}
+
+function _hexToRgb01(hex) {
+  const m = String(hex || "").match(/^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+  if (!m) return [1, 0.85, 0.2];
+  return [m[1], m[2], m[3]].map((h) => parseInt(h, 16) / 255);
+}
+
+// 批注正文：【标签】+ 收入笔记的对话（纯文本）
+function _annPdfContents(ann, getThread, palette) {
+  const tag = (palette || []).find((p) => p.id === ann.color);
+  const label = tag ? displayTagLabel(tag) : (COLOR_MAP[ann.color]?.label || "");
+  const parts = label ? [`【${label}】`] : [];
+  for (const m of ((getThread(ann.id) || {}).messages || [])) {
+    if (!isMsgIncluded(m)) continue;
+    const role = m.role === "user" ? t("mdRoleUser") : t("mdRoleAgent");
+    const c = (m.role === "user" ? _stripPageTag(msgContent(m)) : msgContent(m)).trim();
+    if (c) parts.push(`${role}${LANG === "en" ? ": " : "："}${c}`);
+  }
+  return { label, text: parts.join("\n\n") };
+}
+
+// pjDoc: pdf.js 文档（取原始字节 + 页面几何）；返回带高亮的 PDF 字节
+async function buildHighlightedPdf(pjDoc, anns, getThread, palette) {
+  const { PDFDocument, PDFName, PDFString, PDFHexString, PDFDict } = await loadPdfLib();
+  const doc = await PDFDocument.load(await pjDoc.getData(), { ignoreEncryption: true, updateMetadata: false });
+  const pages = doc.getPages();
+
+  // 1. 清掉旧的 co-read 注释（重复导出 / 导出后又用带高亮的 PDF 打开再导出）
+  for (const pg of pages) {
+    const annots = pg.node.Annots();
+    if (!annots) continue;
+    for (let i = annots.size() - 1; i >= 0; i--) {
+      const d = annots.lookupMaybe(i, PDFDict);
+      const nm = d && d.get(PDFName.of("NM"));
+      const name = nm && typeof nm.decodeText === "function" ? nm.decodeText() : "";
+      if (name.startsWith(COREAD_ANNOT_PREFIX)) annots.remove(i);
+    }
+  }
+
+  // 2. 写新注释
+  const now = new Date();
+  for (const ann of (anns || []).filter(isAnnIncluded)) {
+    const tag = (palette || []).find((p) => p.id === ann.color);
+    const rgb = _hexToRgb01(tag?.color || PALETTE_HEX[ann.color]);
+    const { label, text } = _annPdfContents(ann, getThread, palette);
+    for (const [idx, pe] of (ann.pages || []).entries()) {
+      const pg = pages[pe.page - 1];
+      if (!pg) continue;
+      const vp = (await pjDoc.getPage(pe.page)).getViewport({ scale: 1 });
+      const quads = [];
+      const xs = [], ys = [];
+      for (const r of mergeRectsByLine(pe.rects)) {
+        // 与屏幕一致：高度 *0.88，避免多行叠色
+        const L = r.leftPct * vp.width, R = (r.leftPct + r.widthPct) * vp.width;
+        const T = r.topPct * vp.height, B = (r.topPct + r.heightPct * 0.88) * vp.height;
+        // QuadPoints 顺序：左上、右上、左下、右下（文字方向的四角）
+        const pts = [[L, T], [R, T], [L, B], [R, B]].map(([x, y]) => vp.convertToPdfPoint(x, y));
+        for (const [x, y] of pts) { quads.push(x, y); xs.push(x); ys.push(y); }
+      }
+      if (quads.length === 0) continue;
+      const rect = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+      // 外观流：Multiply 混合填充每个 quad，部分阅读器不会自己生成高亮外观
+      let path = "";
+      for (let q = 0; q < quads.length; q += 8) {
+        const [x1, y1, x2, y2, x3, y3, x4, y4] = quads.slice(q, q + 8).map((v) => v.toFixed(2));
+        path += `${x1} ${y1} m ${x2} ${y2} l ${x4} ${y4} l ${x3} ${y3} l h f\n`;
+      }
+      const ap = doc.context.register(doc.context.stream(
+        `/GS0 gs ${rgb.map((v) => v.toFixed(3)).join(" ")} rg\n${path}`,
+        {
+          Type: "XObject", Subtype: "Form", BBox: rect,
+          Resources: { ExtGState: { GS0: { Type: "ExtGState", BM: "Multiply", ca: 0.4, CA: 0.4 } } },
+        },
+      ));
+      const annot = doc.context.obj({
+        Type: "Annot", Subtype: "Highlight", F: 4,
+        Rect: rect, QuadPoints: quads, C: rgb, CA: 0.4,
+        AP: { N: ap },
+      });
+      annot.set(PDFName.of("NM"), PDFString.of(`${COREAD_ANNOT_PREFIX}${ann.id}-${pe.page}`));
+      annot.set(PDFName.of("T"), PDFHexString.fromText(label ? `co-read · ${label}` : "co-read"));
+      annot.set(PDFName.of("Contents"), PDFHexString.fromText(idx === 0 ? text : `${label ? `【${label}】` : ""}…`));
+      annot.set(PDFName.of("M"), PDFString.fromDate(now));
+      pg.node.addAnnot(doc.context.register(annot));
+    }
+  }
+  // 不用对象流：NM 等明文可被直接检索（判断文件夹里同名 PDF 是否已是 co-read 导出版）
+  return doc.save({ useObjectStreams: false });
+}
+
+async function _writeFileToDir(dir, name, blob) {
+  const fh = await dir.getFileHandle(name, { create: true });
+  const w = await fh.createWritable();
+  await w.write(blob);
+  await w.close();
+}
+
+// 文件夹里已有同名 PDF 且不是 co-read 导出过的（= 用户原件）→ 替换前确认一次
+async function _confirmReplacePdf(dir, name) {
+  let fh;
+  try { fh = await dir.getFileHandle(name); } catch (_) { return true; }  // 不存在
+  try {
+    const head = await (await fh.getFile()).text();
+    if (head.includes(`(${COREAD_ANNOT_PREFIX}`)) return true;  // 之前导出过
+  } catch (_) {}
+  return window.confirm(t("exportPdfReplaceConfirm", name));
+}
+
 // 导出页「下载笔记」
 // 流程：先弹 showSaveFilePicker（必须在用户手势同步链内 → 抢在 await 之前），
 // 用户选好位置 → 后台生成数据 → 写入。这样既不丢用户手势，又避免被下载扩展拦截。
@@ -5707,6 +5843,42 @@ async function downloadFromExportPage() {
       const key = isTopic ? (topic.pdfKeys || [])[0] : state.pdfKey;
       const title = isTopic ? deriveTitleFromPdfKey(key) : (state.pdfTitle || deriveTitleFromPdfKey(state.pdfKey));
       suggestedName = key ? `${paperFiles(key, title).base}.md` : `${_safeFileName(topic ? topic.name : "")}-${stamp}.md`;
+    }
+
+    // 当前篇：导出「笔记 .md + 高亮 PDF」两个文件 —— 选一个文件夹（如论文所在文件夹）直接写入
+    // 不支持文件夹选择的浏览器 → 打包 zip 下载
+    if (!isTopic) {
+      let dir = null;
+      if (window.showDirectoryPicker) {
+        try {
+          dir = await window.showDirectoryPicker({ id: "coread-export", mode: "readwrite" });
+        } catch (e) {
+          if (e.name === "AbortError") return;
+          console.warn("[showDirectoryPicker] fallback to zip:", e);
+        }
+      }
+      const title = state.pdfTitle || deriveTitleFromPdfKey(state.pdfKey);
+      const pf = paperFiles(state.pdfKey, title);
+      const mdBlob = new Blob([generateCurrentPdfMarkdown(exportState.group)], { type: "text/markdown;charset=utf-8" });
+      let pdfBytes = null;
+      try {
+        const topic = state.topics[state.currentTopicId];
+        pdfBytes = await buildHighlightedPdf(state.pdf, state.annotations, (id) => state.threads[id], topic?.palette || []);
+      } catch (e) {
+        console.error("[buildHighlightedPdf]", e);
+      }
+      if (dir) {
+        await _writeFileToDir(dir, `${pf.base}.md`, mdBlob);
+        if (pdfBytes && await _confirmReplacePdf(dir, pf.pdf)) {
+          await _writeFileToDir(dir, pf.pdf, new Blob([pdfBytes], { type: "application/pdf" }));
+        }
+      } else {
+        const files = [{ name: `${pf.base}.md`, text: await mdBlob.text() }];
+        if (pdfBytes) files.push({ name: pf.pdf, bytes: pdfBytes });
+        _triggerDownload(_makeZipBlob(files), `${pf.base}.zip`);
+      }
+      if (!pdfBytes) alert(t("exportPdfFailed"));
+      return;
     }
 
     // 步骤 1：抢在 await 前弹 picker（保留用户手势）
